@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -140,6 +141,64 @@ func (g *gateway) SetRaftNode(n *db.RaftNode) {
 	defer g.lock.Unlock()
 
 	g.info = n
+}
+
+// refreshRaftNode updates the in-memory local raft role from the given list of raft nodes.
+func (g *gateway) refreshRaftNode(nodes []db.RaftNode) {
+	g.lock.RLock()
+	info := g.info
+	g.lock.RUnlock()
+
+	if info == nil {
+		return
+	}
+
+	idx := slices.IndexFunc(nodes, func(node db.RaftNode) bool { return node.ID == info.ID })
+	if idx < 0 || nodes[idx].Role == info.Role {
+		return
+	}
+
+	role := nodes[idx].Role
+
+	// The list may predate our last role change, so only trust it if raft agrees.
+	ctx, cancel := context.WithTimeout(g.ctx, 3*time.Second)
+	defer cancel()
+
+	cowsqlClient, err := g.RaftClient(ctx)
+	if err != nil {
+		logger.Log().Debug("Failed to get cowsql client", "err", err)
+
+		return
+	}
+
+	defer func() { _ = cowsqlClient.Close() }()
+
+	servers, err := cowsqlClient.Cluster(ctx)
+	if err != nil {
+		logger.Log().Debug("Failed to get current cluster", "err", err)
+
+		return
+	}
+
+	idx = slices.IndexFunc(servers, func(server client.NodeInfo) bool { return server.ID == info.ID })
+	if idx < 0 || servers[idx].Role != role {
+		return
+	}
+
+	g.lock.Lock()
+	defer g.lock.Unlock()
+
+	// Check that the role didn't change in the meantime.
+	if g.info != info {
+		return
+	}
+
+	logger.Log().Info("Updating local database role", "role", role)
+
+	// Don't modify the struct in place, callers may still hold it.
+	updated := *info
+	updated.Role = role
+	g.info = &updated
 }
 
 // RaftClient returns a COWSQL connection to the local node.
