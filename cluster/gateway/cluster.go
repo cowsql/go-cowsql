@@ -389,7 +389,7 @@ func (g *gateway) HandlerFuncs(auth func(w http.ResponseWriter, r *http.Request)
 
 		// Handle leader address requests.
 		if r.Method == http.MethodGet {
-			leader, err := g.LeaderAddress()
+			leader, err := g.leaderAddress(false)
 			if err != nil {
 				http.Error(w, "500 no elected leader", http.StatusInternalServerError)
 
@@ -736,6 +736,11 @@ func (g *gateway) WaitLeadership() error {
 
 // LeaderAddress returns the address of the current raft leader.
 func (g *gateway) LeaderAddress() (string, error) {
+	return g.leaderAddress(true)
+}
+
+// leaderAddress returns the address of the current raft leader, optionally asking the other voters for it.
+func (g *gateway) leaderAddress(askVoters bool) (string, error) {
 	// Only snapshot the gateway state under the lock, waiting for a leader can take seconds and would block every other user of the gateway.
 	g.lock.RLock()
 	notClustered := g.memoryDial != nil
@@ -753,7 +758,7 @@ func (g *gateway) LeaderAddress() (string, error) {
 		ctx, cancel := context.WithTimeout(g.ctx, 5*time.Second)
 		defer cancel()
 
-		for {
+		for ctx.Err() == nil {
 			cowsqlClient, err := g.RaftClient(context.TODO())
 			if err != nil {
 				return "", fmt.Errorf("Failed to get cowsql client: %w", err)
@@ -762,6 +767,10 @@ func (g *gateway) LeaderAddress() (string, error) {
 			leader, err := cowsqlClient.Leader(ctx)
 			if err != nil {
 				_ = cowsqlClient.Close()
+
+				if ctx.Err() != nil {
+					break
+				}
 
 				return "", fmt.Errorf("Failed to get leader address: %w", err)
 			}
@@ -776,12 +785,22 @@ func (g *gateway) LeaderAddress() (string, error) {
 
 			select {
 			case <-ctx.Done():
-				return "", ctx.Err()
 			case <-time.After(time.Second):
-				continue
 			}
 		}
+
+		// The local role may be out of date, so fall back to asking the voters.
+		if !askVoters {
+			return "", ctx.Err()
+		}
 	}
+
+	// Never have a member queried over the network query others in turn.
+	if !askVoters {
+		return "", errors.New("Not a voter")
+	}
+
+	localAddress := g.state.ClusterAddress()
 
 	var addresses []string
 
@@ -792,7 +811,7 @@ func (g *gateway) LeaderAddress() (string, error) {
 		}
 
 		for _, node := range nodes {
-			if node.Role != db.RaftVoter {
+			if node.Role != db.RaftVoter || node.Address == localAddress {
 				continue
 			}
 
