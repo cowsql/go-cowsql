@@ -774,30 +774,42 @@ func Assign(gateway cluster.Gateway, nodes []db.RaftNode) error {
 		return errors.New("This member is not included in the given list of database nodes")
 	}
 
-	// Replace our local list of raft nodes with the given one (which
-	// includes ourselves).
+	current := gateway.RaftNode()
+	if !gateway.Initialized() || current == nil {
+		return errors.New("Gateway has not been initialized")
+	}
 
-	err = transaction.Do(context.TODO(), gateway.Node(), func(ctx context.Context) error {
-		tx := gateway.Node()
+	replaceRaftNodes := func(nodes []db.RaftNode) error {
+		return transaction.Do(context.TODO(), gateway.Node(), func(ctx context.Context) error {
+			tx := gateway.Node()
 
-		err := tx.ReplaceRaftNodes(ctx, nodes)
-		if err != nil {
-			return fmt.Errorf("Failed to set raft nodes: %w", err)
+			err := tx.ReplaceRaftNodes(ctx, nodes)
+			if err != nil {
+				return fmt.Errorf("Failed to set raft nodes: %w", err)
+			}
+
+			return nil
+		})
+	}
+
+	// Replace our local list of raft nodes with the given one so the leader can be found.
+	// Our own role is only recorded once the leader has accepted it, as a restart would otherwise start us with a role we don't have.
+	pending := slices.Clone(nodes)
+
+	for i, raftNode := range pending {
+		if raftNode.ID == info.ID {
+			pending[i].Role = current.Role
+
+			break
 		}
+	}
 
-		return nil
-	})
+	err = replaceRaftNodes(pending)
 	if err != nil {
 		return err
 	}
 
-	var transactor func(context.Context, transaction.Transactor, func(ctx context.Context) error) error
-
-	if !gateway.Initialized() {
-		return errors.New("Gateway has not been initialized")
-	}
-
-	transactor = transaction.Do
+	transactor := transaction.Do
 
 	logger.Log().Info("Changing local database role", "role", info.Role)
 
@@ -893,6 +905,11 @@ func Assign(gateway cluster.Gateway, nodes []db.RaftNode) error {
 	err = cowsqlClient.Assign(ctx, info.ID, info.Role)
 	if err != nil {
 		return fmt.Errorf("Failed to assign role %q to %q: %w", info.Role.String(), info.Name, err)
+	}
+
+	err = replaceRaftNodes(nodes)
+	if err != nil {
+		return err
 	}
 
 	gateway.SetRaftNode(info)
